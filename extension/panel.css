@@ -1,0 +1,61 @@
+/* A row highlights as a whole, like a single menu item, instead of each of its buttons. */
+#browsersec-view .browsersec-row {
+  margin-inline: var(--space-small);
+  padding-inline-end: var(--space-small);
+  border-radius: var(--border-radius-circle);
+}
+
+#browsersec-view .browsersec-row:is(:hover, :focus-within) {
+  background-color: var(--button-background-color-ghost-hover);
+}
+
+#browsersec-view .browsersec-row > .subviewbutton {
+  margin: 0;
+  background-color: transparent;
+}
+
+#browsersec-view .browsersec-entry {
+  align-items: center;
+  padding: var(--panel-menuitem-padding);
+}
+
+#browsersec-view .browsersec-entry:active {
+  background-color: transparent;
+}
+
+#browsersec-view .browsersec-row:has(.browsersec-entry:active) {
+  background-color: var(--button-background-color-ghost-active);
+}
+
+#browsersec-view .browsersec-labels {
+  min-width: 0;
+  margin-inline-start: var(--space-small);
+}
+
+#browsersec-view .browsersec-name,
+#browsersec-view .browsersec-username {
+  margin: 0;
+}
+
+#browsersec-view .browsersec-username {
+  color: var(--text-color-deemphasized);
+  font-size: 0.9em;
+}
+
+/* Copy buttons only show where the row is in use, but keep their room, so the list doesn't shift. */
+#browsersec-view .browsersec-copy {
+  visibility: hidden;
+  border-radius: var(--border-radius-circle);
+}
+
+#browsersec-view .browsersec-row:is(:hover, :focus-within) .browsersec-copy {
+  visibility: visible;
+}
+
+#browsersec-view .browsersec-row > .browsersec-copy:hover {
+  background-color: var(--button-background-color-ghost-active);
+}
+
+#browsersec-view .browsersec-footer {
+  padding: var(--panel-subview-body-padding);
+}

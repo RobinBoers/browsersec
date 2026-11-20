@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "browsersec",
+  "description": "Fills logins from sec through Firefox's own password manager.",
+  "version": "0.1.0",
+  "browser_specific_settings": {
+    "gecko": { "id": "browsersec@sec" }
+  },
+  "background": { "scripts": ["background.js"] },
+  "experiment_apis": {
+    "browsersec": {
+      "schema": "schema.json",
+      "parent": {
+        "scopes": ["addon_parent"],
+        "script": "api.js",
+        "paths": [["browsersec"]]
+      }
+    }
+  }
+}

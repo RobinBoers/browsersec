@@ -1,0 +1,13 @@
+[
+  {
+    "namespace": "browsersec",
+    "functions": [
+      {
+        "name": "enable",
+        "type": "function",
+        "async": true,
+        "parameters": []
+      }
+    ]
+  }
+]
