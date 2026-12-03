@@ -38,6 +38,7 @@ function search(entries, query) {
 
 export class Panel {
   #actions
+  #entries = []
 
   // actions: { list(), recent(host), copy(window, key, field), fill(window, entry) }, recent(host)
   // gives the keys of the logins used on that host, most recent first.
@@ -58,6 +59,10 @@ export class Panel {
         node.style.listStyleImage = `url("${ICON}")`
       },
       onViewShowing: event => this.#showMain(event.target),
+    })
+
+    this.#actions.list().then(entries => {
+      this.#entries = entries ?? this.#entries
     })
   }
 
@@ -119,13 +124,13 @@ export class Panel {
   async #showMain(view) {
     const input = view.querySelector("moz-input-search")
     input.value = ""
-    view.entries = []
+    view.entries = this.#entries
     this.#render(view)
-
-    view.entries = (await this.#actions.list()) ?? []
-    this.#render(view)
-
     input.focus()
+
+    this.#entries = (await this.#actions.list()) ?? this.#entries
+    view.entries = this.#entries
+    this.#render(view)
   }
 
   #render(view) {
