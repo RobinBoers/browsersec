@@ -1,9 +1,10 @@
+import { matches } from "./Storage.sys.mjs"
+
 const { CustomizableUI } = ChromeUtils.importESModule("moz-src:///browser/components/customizableui/CustomizableUI.sys.mjs")
 const { LoginHelper } = ChromeUtils.importESModule("resource://gre/modules/LoginHelper.sys.mjs")
 
 const WIDGET = "browsersec-button"
 const MAIN = "browsersec-view"
-const ENTRY = "browsersec-entry"
 const ICON = "chrome://browser/skin/login.svg"
 const COPY_ICON = "chrome://global/skin/icons/edit-copy.svg"
 const PASSWORD_ICON = "chrome://browser/skin/login.svg"
@@ -12,9 +13,10 @@ const CODE_ICON = "chrome://browser/skin/history.svg"
 // Rendering every entry of a large store makes the panel sluggish, searching narrows it down anyway.
 const LIMIT = 50
 
+const RECENT_LIMIT = 3
+
 const XHTML = "http://www.w3.org/1999/xhtml"
 
-const matchesHost = (entry, host) => entry.hosts.some(h => h == host || host.endsWith(`.${h}`))
 const nameOf = entry => entry.hosts[0] ?? entry.entry
 
 function currentHost(window) {
@@ -37,7 +39,8 @@ function search(entries, query) {
 export class Panel {
   #actions
 
-  // actions: { list(), copy(key, field), fill(window, key), fillCode(window, key) }
+  // actions: { list(), recent(), copy(key, field), fill(window, entry) }, recent() gives the keys of
+  // the logins used last, most recent first.
   constructor(actions) {
     this.#actions = actions
   }
@@ -62,7 +65,7 @@ export class Panel {
     CustomizableUI.destroyWidget(WIDGET)
 
     for (const window of CustomizableUI.windows) {
-      for (const id of [MAIN, ENTRY]) window.document.getElementById(id)?.remove()
+      window.document.getElementById(MAIN)?.remove()
     }
   }
 
@@ -110,14 +113,7 @@ export class Panel {
 
     main.append(header, list, document.createXULElement("toolbarseparator"), footer)
 
-    const entry = document.createXULElement("panelview")
-    entry.id = ENTRY
-
-    const actions = document.createXULElement("vbox")
-    actions.className = "panel-subview-body"
-    entry.append(actions)
-
-    document.getElementById("appMenu-viewCache").append(main, entry)
+    document.getElementById("appMenu-viewCache").append(main)
   }
 
   async #showMain(view) {
@@ -139,8 +135,10 @@ export class Panel {
     const list = view.querySelector(".panel-subview-body")
 
     const found = search(view.entries ?? [], query)
-    const here = found.filter(entry => host && matchesHost(entry, host))
-    const rest = found.filter(entry => !here.includes(entry)).sort((a, b) => nameOf(a).localeCompare(nameOf(b)))
+    const recent = this.#actions.recent().map(key => found.find(entry => entry.key == key)).filter(Boolean).slice(0, RECENT_LIMIT)
+    const others = found.filter(entry => !recent.includes(entry))
+    const here = others.filter(entry => matches(entry, host))
+    const rest = others.filter(entry => !here.includes(entry)).sort((a, b) => nameOf(a).localeCompare(nameOf(b)))
 
     const copy = (entry, field, icon, label) => {
       const element = document.createXULElement("toolbarbutton")
@@ -161,7 +159,10 @@ export class Panel {
       const element = document.createXULElement("toolbarbutton")
       element.className = "subviewbutton subviewbutton-iconic browsersec-entry"
       element.setAttribute("flex", "1")
-      element.addEventListener("command", () => this.#showEntry(element, entry))
+      element.addEventListener("command", () => {
+        view.closest("panel").hidePopup()
+        this.#actions.fill(document.defaultView, entry)
+      })
 
       const icon = document.createXULElement("image")
       icon.className = "toolbarbutton-icon"
@@ -192,40 +193,16 @@ export class Panel {
       return item
     }
 
-    const children = here.slice(0, LIMIT).map(row)
-    if (here.length && rest.length) children.push(document.createXULElement("toolbarseparator"))
-    children.push(...rest.slice(0, LIMIT - here.length).map(row))
+    let room = LIMIT
+    const children = [recent, here, rest]
+      .map(section => {
+        const shown = section.slice(0, room)
+        room -= shown.length
+        return shown
+      })
+      .filter(shown => shown.length)
+      .flatMap((shown, i) => [...(i ? [document.createXULElement("toolbarseparator")] : []), ...shown.map(row)])
 
     list.replaceChildren(...children)
-  }
-
-  #showEntry(anchor, entry) {
-    const document = anchor.ownerDocument
-    const window = document.defaultView
-    const view = document.getElementById(ENTRY)
-    const panel = anchor.closest("panel")
-
-    view.setAttribute("title", nameOf(entry))
-
-    const action = (label, run) => {
-      const element = document.createXULElement("toolbarbutton")
-      element.className = "subviewbutton"
-      element.setAttribute("label", label)
-      element.addEventListener("command", () => {
-        panel.hidePopup()
-        run()
-      })
-      return element
-    }
-
-    const actions = [action("Fill", () => this.#actions.fill(window, entry.key))]
-    if (entry.totp) actions.push(action("Fill one-time code", () => this.#actions.fillCode(window, entry.key)))
-    if (entry.username) actions.push(action("Copy username", () => this.#actions.copy(entry.key, 'user')))
-    actions.push(action("Copy password", () => this.#actions.copy(entry.key, 'pass')))
-    if (entry.totp) actions.push(action("Copy one-time code", () => this.#actions.copy(entry.key, 'totp')))
-
-    view.querySelector(".panel-subview-body").replaceChildren(...actions)
-
-    window.PanelMultiView.forNode(anchor.closest("panelmultiview")).showSubView(ENTRY, anchor)
   }
 }

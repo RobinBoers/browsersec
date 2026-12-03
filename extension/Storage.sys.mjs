@@ -23,7 +23,9 @@ function guidFor(key) {
   return guids.get(key)
 }
 
-function hostOf(origin) {
+export const keyForGuid = guid => [...guids].find(([, g]) => g == guid)?.[0] ?? null
+
+export function hostOf(origin) {
   try {
     return Services.io.newURI(origin).host.replace(/^www\./, "")
   } catch {
@@ -35,7 +37,7 @@ function hostOf(origin) {
 // on. Those stay in Firefox's own storage.
 const internal = origin => typeof origin == "string" && origin.startsWith("chrome://")
 
-const matches = (credential, host) => !!host && credential.hosts.some(h => h == host || host.endsWith(`.${h}`))
+export const matches = (credential, host) => !!host && credential.hosts.some(h => h == host || host.endsWith(`.${h}`))
 
 // A credential from the backend as Firefox's login, for an origin and, for HTTP auth, a realm.
 export const toLogin = (credential, origin = credential.origin, httpRealm = null) =>

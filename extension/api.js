@@ -1,6 +1,7 @@
 "use strict"
 
 const { LoginHelper } = ChromeUtils.importESModule("resource://gre/modules/LoginHelper.sys.mjs")
+const { LoginManagerParent } = ChromeUtils.importESModule("resource://gre/modules/LoginManagerParent.sys.mjs")
 const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs")
 const { setTimeout } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs")
 
@@ -170,18 +171,58 @@ function focusedGlobal(window) {
   return context.currentWindowGlobal
 }
 
-// Filling from the toolbar menu, through Firefox's own form filling, into the field our actor picks.
-async function fill(window, key) {
+// Logins used this session, most recent last, by key and time of use.
+const used = new Map()
+
+// How long after using a login the site's code field gets that login's code.
+const CODE_WINDOW = 60_000
+
+function use(key) {
+  used.delete(key)
+  used.set(key, Date.now())
+}
+
+const recentlyUsed = () => [...used.keys()].reverse()
+
+// The code for a code field: from the login used on the site last, or else the site's only login with
+// a code. With several and none used, it's anyone's guess, so nothing is filled.
+async function codeFor(origin) {
+  const host = modules.hostOf(origin)
+  const entries = (await request({ type: 'list' }))?.entries ?? []
+  const candidates = entries.filter(entry => entry.totp && modules.matches(entry, host))
+  const fresh = candidates
+    .filter(entry => Date.now() - (used.get(entry.key) ?? 0) < CODE_WINDOW)
+    .sort((a, b) => used.get(b.key) - used.get(a.key))
+
+  const entry = fresh[0] ?? (candidates.length == 1 ? candidates[0] : null)
+  if (!entry) {
+    if (candidates.length) log(`code: ${candidates.length} logins with a code for ${host}, none used recently`)
+    return null
+  }
+
+  return (await request({ type: 'code', key: entry.key }))?.code ?? null
+}
+
+// Filling from the toolbar menu, into the field our actor picks: a one-time code when that's what
+// the page asks for, or else the login, through Firefox's own form filling.
+async function fill(window, entry) {
   const browser = window.gBrowser.selectedBrowser
   const global = focusedGlobal(window)
-
   const target = await global.getActor(ACTOR).sendQuery("target")
-  if (!target) {
+  use(entry.key)
+
+  if (target.code && entry.totp) {
+    const response = await request({ type: 'code', key: entry.key })
+    if (response) await global.getActor(ACTOR).sendQuery("fill-code", { code: response.code })
+    return
+  }
+
+  if (!target.login) {
     log(`fill: no field to fill on ${global.documentURI.spec}`)
     return
   }
 
-  const response = await request({ type: 'secret', key })
+  const response = await request({ type: 'secret', key: entry.key })
   if (!response) return
 
   const formOrigin = LoginHelper.getLoginOrigin(global.documentURI.spec)
@@ -189,18 +230,8 @@ async function fill(window, key) {
     browser,
     loginFormOrigin: formOrigin,
     login: modules.toLogin(response.login, formOrigin),
-    inputElementIdentifier: target,
+    inputElementIdentifier: target.login,
   })
-}
-
-// Firefox's form filling knows nothing of one-time codes, our actor fills those itself.
-async function fillCode(window, key) {
-  const response = await request({ type: 'code', key })
-  if (!response) return
-
-  const global = focusedGlobal(window)
-  const filled = await global.getActor(ACTOR).sendQuery("fill-code", { code: response.code })
-  if (!filled) log(`fill: no field for a one-time code on ${global.documentURI.spec}`)
 }
 
 async function enable(extension) {
@@ -210,9 +241,10 @@ async function enable(extension) {
   // Through moz-extension, content processes can't read the extension's files directly from disk.
   Services.io.getProtocolHandler("resource").QueryInterface(Ci.nsIResProtocolHandler).setSubstitution(RESOURCE, extension.baseURI)
 
-  const { SecStorage, toLogin } = ChromeUtils.importESModule(`resource://${RESOURCE}/Storage.sys.mjs`)
+  const { SecStorage, toLogin, hostOf, matches, keyForGuid } = ChromeUtils.importESModule(`resource://${RESOURCE}/Storage.sys.mjs`)
   const { Panel } = ChromeUtils.importESModule(`resource://${RESOURCE}/Panel.sys.mjs`)
-  modules.toLogin = toLogin
+  const { BrowsersecFillParent } = ChromeUtils.importESModule(`resource://${RESOURCE}/FillParent.sys.mjs`)
+  Object.assign(modules, { toLogin, hostOf, matches, BrowsersecFillParent })
 
   // sec takes the place of Firefox's own storage, which comes back when browsersec stops.
   const manager = Services.logins.wrappedJSObject
@@ -232,11 +264,25 @@ async function enable(extension) {
   for (const window of Services.wm.getEnumerator("navigator:browser")) patchWindow(window)
   Services.obs.addObserver(windowObserver, "browser-delayed-startup-finished")
 
+  // Picking a login from the dropdown is the only sign of which login gets used, Firefox's own
+  // record of use only comes on saving, which is off.
+  originals.entrySelected = LoginManagerParent.prototype.onAutoCompleteEntrySelected
+  LoginManagerParent.prototype.onAutoCompleteEntrySelected = function (message, data, ...rest) {
+    const key = message == "PasswordManager:OnFieldAutoComplete" && keyForGuid(data?.guid)
+    if (key) use(key)
+    return originals.entrySelected.call(this, message, data, ...rest)
+  }
+
+  BrowsersecFillParent.codeFor = codeFor
   ChromeUtils.registerWindowActor(ACTOR, {
     parent: { esModuleURI: `resource://${RESOURCE}/FillParent.sys.mjs` },
-    child: { esModuleURI: `resource://${RESOURCE}/FillChild.sys.mjs` },
+    child: {
+      esModuleURI: `resource://${RESOURCE}/FillChild.sys.mjs`,
+      events: { focusin: {} },
+    },
     allFrames: true,
-    // The parent takes nothing from the page but a field reference, handed straight back to Firefox's own fill.
+    // The parent takes nothing from the page but a field reference, handed straight back to Firefox's
+    // own fill, and requests for a code, answered for the site of the page's principal only.
     safeForUntrustedWebProcess: true,
   })
 
@@ -250,9 +296,12 @@ async function enable(extension) {
 
   panel = new Panel({
     list: () => request({ type: 'list' }).then(response => response?.entries),
-    copy: (key, field) => request({ type: 'copy', key, field }),
+    recent: recentlyUsed,
+    copy: (key, field) => {
+      use(key)
+      return request({ type: 'copy', key, field })
+    },
     fill,
-    fillCode,
   })
   panel.create()
 }
@@ -264,6 +313,8 @@ function disable() {
   panel?.destroy()
   panel = null
   ChromeUtils.unregisterWindowActor(ACTOR)
+  if (modules.BrowsersecFillParent) modules.BrowsersecFillParent.codeFor = null
+  if (originals.entrySelected) LoginManagerParent.prototype.onAutoCompleteEntrySelected = originals.entrySelected
   ChromeUtils.unregisterWindowActor(ABOUT_LOGINS_ACTOR)
 
   Services.obs.removeObserver(windowObserver, "browser-delayed-startup-finished")
