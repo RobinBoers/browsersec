@@ -61,7 +61,12 @@ url-origin() {
 # Store helpers
 
 store-head() {
-  git -C "$1" rev-parse -q --verify HEAD || true
+  # This is the same call as sec does, so memoized already.
+  status=$(memo git -C "$1" status --porcelain=v2 --branch)
+
+  if [[ $status =~ \#\ branch\.oid\ ([0-9a-f]+) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  fi
 }
 
 store-changes() {
@@ -164,7 +169,7 @@ snapshot-commit() {
   file=$(snapshot-file "$1")
 
   if [ -f "${file%.gpg}.commit" ]; then
-    cat "${file%.gpg}.commit"
+    printf '%s\n' "$(< "${file%.gpg}.commit")"
   fi
 }
 
@@ -231,7 +236,7 @@ catalog-commit() {
   file=$(catalog-file "$1")
 
   if [ -f "$file.commit" ]; then
-    cat "$file.commit"
+    printf '%s\n' "$(< "$file.commit")"
   fi
 }
 
@@ -250,7 +255,7 @@ catalog-read() {
     file=$(catalog-file "$store")
 
     if [ -f "$file.json" ]; then
-      cat "$file.json"
+      printf '%s\n' "$(< "$file.json")"
     fi
   done
 }
@@ -400,8 +405,7 @@ respond() {
 
   mapfile -t stores < <(list-stores)
 
-  id=$(jq '.id' <<< "$1")
-  type=$(jq -r '.type // "logins"' <<< "$1")
+  IFS=$'\t' read -r id type < <(jq -r '[(.id | tojson), .type // "logins"] | @tsv' <<< "$1")
 
   for store in "${stores[@]}"; do
     use-store "$store"
@@ -428,7 +432,7 @@ respond() {
     *) err "unknown request type '$type'" ;;
   esac
 
-  jq -c --argjson id "$id" '{id: $id} + .' <<< "$response" >&"$out"
+  printf '{"id":%s,%s\n' "$id" "${response#\{}" >&"$out"
 }
 
 serve() {
