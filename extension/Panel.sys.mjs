@@ -40,7 +40,7 @@ export class Panel {
   #actions
   #entries = []
 
-  // actions: { list(), recent(host), copy(window, key, field), fill(window, entry) }, recent(host)
+  // actions: { list(), recent(host), copy(window, key, field), fill(window, entry), sync() }, recent(host)
   // gives the keys of the logins used on that host, most recent first.
   constructor(actions) {
     this.#actions = actions
@@ -86,8 +86,8 @@ export class Panel {
     main.append(style)
 
     // Enough room around it for the focus ring.
-    const header = document.createXULElement("vbox")
-    header.style.padding = "var(--space-medium) var(--space-medium) var(--space-small)"
+    const header = document.createXULElement("hbox")
+    header.className = "browsersec-header"
 
     const input = document.createElementNS(XHTML, "moz-input-search")
     input.setAttribute("placeholder", "Search passwords")
@@ -97,7 +97,20 @@ export class Panel {
       event.preventDefault()
       main.querySelector(".panel-subview-body toolbarbutton")?.doCommand()
     })
-    header.append(input)
+    const sync = document.createElementNS(XHTML, "moz-button")
+    sync.setAttribute("type", "icon ghost")
+    sync.setAttribute("iconsrc", "chrome://global/skin/icons/reload.svg")
+    sync.setAttribute("title", "Reload passwords")
+    sync.addEventListener("click", async () => {
+      sync.disabled = true
+      await this.#actions.sync()
+      this.#entries = (await this.#actions.list()) ?? this.#entries
+      main.entries = this.#entries
+      this.#render(main)
+      sync.disabled = false
+    })
+
+    header.append(input, sync)
 
     const list = document.createXULElement("vbox")
     list.className = "panel-subview-body"

@@ -130,6 +130,7 @@ const modules = {}
 const originals = {}
 let enabled = false
 let panel = null
+let storage = null
 
 // Dropdown rows
 
@@ -252,12 +253,13 @@ async function enable(extension) {
   const { SecStorage, toLogin, hostOf, matches, keyForGuid } = ChromeUtils.importESModule(`resource://${RESOURCE}/Storage.sys.mjs`)
   const { Panel } = ChromeUtils.importESModule(`resource://${RESOURCE}/Panel.sys.mjs`)
   const { BrowsersecFillParent } = ChromeUtils.importESModule(`resource://${RESOURCE}/FillParent.sys.mjs`)
-  Object.assign(modules, { toLogin, hostOf, matches, BrowsersecFillParent })
+  const { BrowsersecAboutLoginsParent } = ChromeUtils.importESModule(`resource://${RESOURCE}/AboutLoginsParent.sys.mjs`)
+  Object.assign(modules, { toLogin, hostOf, matches, BrowsersecFillParent, BrowsersecAboutLoginsParent })
 
   // sec takes the place of Firefox's own storage, which comes back when browsersec stops.
   const manager = Services.logins.wrappedJSObject
   await manager.initializationPromise
-  const storage = new SecStorage(request, log, manager._storage)
+  storage = new SecStorage(request, log, manager._storage)
   originals.storage = manager._storage
   originals.savingEnabled = manager.getLoginSavingEnabled
   manager._storage = storage
@@ -294,7 +296,9 @@ async function enable(extension) {
     safeForUntrustedWebProcess: true,
   })
 
+  BrowsersecAboutLoginsParent.sync = () => storage.sync()
   ChromeUtils.registerWindowActor(ABOUT_LOGINS_ACTOR, {
+    parent: { esModuleURI: `resource://${RESOURCE}/AboutLoginsParent.sys.mjs` },
     child: {
       esModuleURI: `resource://${RESOURCE}/AboutLoginsChild.sys.mjs`,
       events: { DOMContentLoaded: {} },
@@ -310,6 +314,7 @@ async function enable(extension) {
       return request({ type: 'copy', key, field })
     },
     fill,
+    sync: () => storage.sync(),
   })
   panel.create()
 }
@@ -324,10 +329,14 @@ function disable() {
   if (modules.BrowsersecFillParent) modules.BrowsersecFillParent.codeFor = null
   if (originals.entrySelected) LoginManagerParent.prototype.onAutoCompleteEntrySelected = originals.entrySelected
   ChromeUtils.unregisterWindowActor(ABOUT_LOGINS_ACTOR)
+  if (modules.BrowsersecAboutLoginsParent) modules.BrowsersecAboutLoginsParent.sync = null
 
   Services.obs.removeObserver(windowObserver, "browser-delayed-startup-finished")
   for (const window of Services.wm.getEnumerator("navigator:browser")) unpatchWindow(window)
   Services.prefs.getDefaultBranch("").setBoolPref(FOOTER_PREF, originals.footer)
+
+  storage?.stop()
+  storage = null
 
   const manager = Services.logins.wrappedJSObject
   if (originals.storage) manager._storage = originals.storage

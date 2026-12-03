@@ -2,7 +2,7 @@
 // the account and menu buttons that lead to Sync, import and export.
 const HIDDEN = {
   document: ["fxaccounts-button", "menu-button"],
-  "login-list": [".create-login-button-container"],
+  "login-list": ["create-login-button"],
   "login-item": ["edit-button", "delete-button"],
 }
 
@@ -21,6 +21,29 @@ function forwardStrayClicks(list) {
 }
 
 export class BrowsersecAboutLoginsChild extends JSWindowActorChild {
+  // In the place of the hidden create button, next to the search field, styled like it.
+  #addSyncButton(root) {
+    const document = this.document
+    const button = document.createElement("button")
+    button.className = "icon-button"
+    button.title = "Reload passwords"
+    button.style.cssText = "margin: 0; display: inline-flex; align-items: center; min-width: auto"
+
+    const icon = document.createElement("img")
+    icon.src = "chrome://global/skin/icons/reload.svg"
+    icon.setAttribute("role", "presentation")
+    icon.style.cssText = "-moz-context-properties: fill; fill: currentColor"
+    button.append(icon)
+
+    button.addEventListener("click", async () => {
+      button.disabled = true
+      await this.sendQuery("sync")
+      button.disabled = false
+    })
+
+    root.querySelector(".create-login-button-container")?.append(button)
+  }
+
   async handleEvent() {
     const document = this.document
     if (!document.documentURI.startsWith("about:logins")) return
@@ -36,6 +59,9 @@ export class BrowsersecAboutLoginsChild extends JSWindowActorChild {
     }
 
     const list = document.querySelector("login-list")
-    if (list?.shadowRoot) forwardStrayClicks(list)
+    if (!list?.shadowRoot) return
+
+    forwardStrayClicks(list)
+    this.#addSyncButton(list.shadowRoot)
   }
 }

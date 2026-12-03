@@ -1,7 +1,10 @@
 const { LoginHelper } = ChromeUtils.importESModule("resource://gre/modules/LoginHelper.sys.mjs")
+const { setInterval, clearInterval } = ChromeUtils.importESModule("resource://gre/modules/Timer.sys.mjs")
 
 // How long the logins in memory are trusted before asking sec whether its stores moved.
 const RECHECK_TIME = 3_000
+
+const SYNC_INTERVAL = 60_000
 
 const readOnly = () => {
   throw new Components.Exception("browsersec is read-only", Cr.NS_ERROR_NOT_IMPLEMENTED)
@@ -68,6 +71,7 @@ export class SecStorage {
   #loaded = false
   #checked = 0
   #syncing = null
+  #timer
 
   // request(message) resolves to the backend's response, or null when it failed. native is the
   // storage Firefox had, for its internal logins.
@@ -75,6 +79,11 @@ export class SecStorage {
     this.#request = request
     this.#log = log
     this.#native = native
+    this.#timer = setInterval(() => this.sync(), SYNC_INTERVAL)
+  }
+
+  stop() {
+    clearInterval(this.#timer)
   }
 
   get backendName() {
@@ -115,8 +124,8 @@ export class SecStorage {
     }
   }
 
-  #sync() {
-    if (!this.#loaded || Date.now() - this.#checked < RECHECK_TIME) return null
+  sync() {
+    if (!this.#loaded) return this.load()
 
     this.#syncing ??= this.#applyChanges().finally(() => {
       this.#syncing = null
@@ -153,10 +162,11 @@ export class SecStorage {
     }
   }
 
-  // The logins in memory, up to date. Waits for the first load if it hasn't happened yet.
+  // The logins in memory. Waits for the first load if it hasn't happened yet, changes after that come in
+  // the background.
   async #current() {
     if (!this.#loaded) await this.load()
-    await this.#sync()
+    if (Date.now() - this.#checked >= RECHECK_TIME) this.sync()
     return [...this.#credentials.values()]
   }
 

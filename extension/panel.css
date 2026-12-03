@@ -59,3 +59,14 @@
 #browsersec-view .browsersec-footer {
   padding: var(--panel-subview-body-padding);
 }
+
+/* Enough room around the search field for its focus ring. */
+#browsersec-view .browsersec-header {
+  align-items: center;
+  gap: var(--space-small);
+  padding: var(--space-medium) var(--space-medium) var(--space-small);
+}
+
+#browsersec-view .browsersec-header > moz-input-search {
+  flex: 1;
+}
