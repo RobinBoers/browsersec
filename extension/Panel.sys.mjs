@@ -39,8 +39,8 @@ function search(entries, query) {
 export class Panel {
   #actions
 
-  // actions: { list(), recent(), copy(key, field), fill(window, entry) }, recent() gives the keys of
-  // the logins used last, most recent first.
+  // actions: { list(), recent(host), copy(window, key, field), fill(window, entry) }, recent(host)
+  // gives the keys of the logins used on that host, most recent first.
   constructor(actions) {
     this.#actions = actions
   }
@@ -135,7 +135,11 @@ export class Panel {
     const list = view.querySelector(".panel-subview-body")
 
     const found = search(view.entries ?? [], query)
-    const recent = this.#actions.recent().map(key => found.find(entry => entry.key == key)).filter(Boolean).slice(0, RECENT_LIMIT)
+    const recent = this.#actions
+      .recent(host)
+      .map(key => found.find(entry => entry.key == key))
+      .filter(Boolean)
+      .slice(0, RECENT_LIMIT)
     const others = found.filter(entry => !recent.includes(entry))
     const here = others.filter(entry => matches(entry, host))
     const rest = others.filter(entry => !here.includes(entry)).sort((a, b) => nameOf(a).localeCompare(nameOf(b)))
@@ -147,7 +151,7 @@ export class Panel {
       element.setAttribute("tooltiptext", label)
       element.addEventListener("command", () => {
         view.closest("panel").hidePopup()
-        this.#actions.copy(entry.key, field)
+        this.#actions.copy(document.defaultView, entry.key, field)
       })
       return element
     }

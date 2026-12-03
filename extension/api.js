@@ -171,18 +171,26 @@ function focusedGlobal(window) {
   return context.currentWindowGlobal
 }
 
-// Logins used this session, most recent last, by key and time of use.
+// When each login was last used this session, by the host of the page it was used on: the site in
+// the address bar, not the frame it was filled into. Most recent last.
 const used = new Map()
 
 // How long after using a login the site's code field gets that login's code.
 const CODE_WINDOW = 60_000
 
-function use(key) {
-  used.delete(key)
-  used.set(key, Date.now())
+const siteOf = browser => modules.hostOf(browser?.currentURI?.spec ?? "")
+
+function use(key, site) {
+  if (!site) return
+  const here = used.get(site) ?? new Map()
+  here.delete(key)
+  here.set(key, Date.now())
+  used.set(site, here)
 }
 
-const recentlyUsed = () => [...used.keys()].reverse()
+const lastUse = key => Math.max(0, ...[...used.values()].map(here => here.get(key) ?? 0))
+
+const recentlyUsed = site => [...(used.get(site)?.keys() ?? [])].reverse()
 
 // The code for a code field: from the login used on the site last, or else the site's only login with
 // a code. With several and none used, it's anyone's guess, so nothing is filled.
@@ -191,8 +199,8 @@ async function codeFor(origin) {
   const entries = (await request({ type: 'list' }))?.entries ?? []
   const candidates = entries.filter(entry => entry.totp && modules.matches(entry, host))
   const fresh = candidates
-    .filter(entry => Date.now() - (used.get(entry.key) ?? 0) < CODE_WINDOW)
-    .sort((a, b) => used.get(b.key) - used.get(a.key))
+    .filter(entry => Date.now() - lastUse(entry.key) < CODE_WINDOW)
+    .sort((a, b) => lastUse(b.key) - lastUse(a.key))
 
   const entry = fresh[0] ?? (candidates.length == 1 ? candidates[0] : null)
   if (!entry) {
@@ -209,7 +217,7 @@ async function fill(window, entry) {
   const browser = window.gBrowser.selectedBrowser
   const global = focusedGlobal(window)
   const target = await global.getActor(ACTOR).sendQuery("target")
-  use(entry.key)
+  use(entry.key, siteOf(browser))
 
   if (target.code && entry.totp) {
     const response = await request({ type: 'code', key: entry.key })
@@ -269,7 +277,7 @@ async function enable(extension) {
   originals.entrySelected = LoginManagerParent.prototype.onAutoCompleteEntrySelected
   LoginManagerParent.prototype.onAutoCompleteEntrySelected = function (message, data, ...rest) {
     const key = message == "PasswordManager:OnFieldAutoComplete" && keyForGuid(data?.guid)
-    if (key) use(key)
+    if (key) use(key, siteOf(this.browsingContext.top.embedderElement))
     return originals.entrySelected.call(this, message, data, ...rest)
   }
 
@@ -297,8 +305,8 @@ async function enable(extension) {
   panel = new Panel({
     list: () => request({ type: 'list' }).then(response => response?.entries),
     recent: recentlyUsed,
-    copy: (key, field) => {
-      use(key)
+    copy: (window, key, field) => {
+      use(key, siteOf(window.gBrowser.selectedBrowser))
       return request({ type: 'copy', key, field })
     },
     fill,
