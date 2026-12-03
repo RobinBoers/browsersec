@@ -7,9 +7,6 @@ source sec
 
 required jq
 
-# Separates the cache's fields. Not a tab, read collapses consecutive tabs and empty fields with them.
-sep=$'\x1f'
-
 usage() {
   echo "Usage: $(basename "$0")"
   echo
@@ -35,98 +32,21 @@ usage() {
   exit 0
 }
 
-# Store helpers
+# URL helpers
 
-stores() {
-  dirs=()
+url-authority() {
+  authority=${1#*://}
+  authority=${authority%%[/?#]*}
+  authority=${authority##*@}
 
-  for dir in "$SEC_DATA_HOME"/*/; do
-    [ ! -d "$dir" ] || dirs+=("$dir")
-  done
-
-  [ -z "${SEC_STORE:-}" ] || dirs+=("$SEC_STORE")
-
-  for dir in "${dirs[@]}"; do
-    (use-store "$dir" && printf '%s\n' "$SEC_STORE")
-  done | sort -u
+  printf '%s\n' "${authority,,}"
 }
 
 url-host() {
-  host=${1#*://}
-  host=${host%%[/?#]*}
-  host=${host##*@}
+  host=$(url-authority "$1")
   host=${host%:*}
-  host=${host,,}
+
   printf '%s\n' "${host#www.}"
-}
-
-# Prints the logins as 'store, entry, hosts, user, keys', separated by $sep. A login has a url, and
-# is a web entry, or an entry without proto that has a pass. Cards, licenses, ssh keys and the like
-# stay in sec, even when they have a url.
-index-store() {
-  use-store "$1"
-  index-update
-
-  while IFS= read -r entry; do
-    # Like load, but an entry that fails to decrypt doesn't hide the rest of the store.
-    if ! peek "$entry"; then
-      if ! content=$(decrypt "$SEC_STORE/$entry.gpg"); then
-        echo "skipping $entry" >&2
-        continue
-      fi
-      parse "$entry" < <(printf '%s\n' "$content") || continue
-    fi
-
-    hosts=()
-    user=
-    kind=
-    haspass=
-
-    for i in "${!__sec__keys[@]}"; do
-      case ${__sec__keys[i]} in
-        url) [ -z "${__sec__values[i]}" ] || hosts+=("$(url-host "${__sec__values[i]}")") ;;
-        user) [ -n "$user" ] || user=${__sec__values[i]} ;;
-        proto) kind=${__sec__values[i]} ;;
-        pass) haspass=1 ;;
-      esac
-    done
-
-    [ -n "$kind" ] || kind=$(default-proto "$entry")
-    [ "${#hosts[@]}" -gt 0 ] || continue
-    [ "$kind" = 'web' ] || { [ -z "$kind" ] && [ -n "$haspass" ]; } || continue
-
-    printf "%s$sep%s$sep%s$sep%s$sep%s\n" "$SEC_STORE" "$entry" "${hosts[*]}" "$user" "${__sec__keys[*]}"
-  done < <(list-store)
-}
-
-# Rebuilds the cache of entries whenever a store's HEAD moves.
-refresh() {
-  mapfile -t dirs < <(stores)
-
-  for store in "${dirs[@]}"; do
-    printf '%s %s\n' "$store" "$([ ! -d "$store/.git" ] || git -C "$store" rev-parse -q --verify HEAD || true)"
-  done > "$tmp/signature.new"
-
-  if ! cmp -s "$tmp/signature.new" "$tmp/signature"; then
-    for store in "${dirs[@]}"; do
-      index-store "$store"
-    done > "$tmp/cache"
-
-    mv "$tmp/signature.new" "$tmp/signature"
-  fi
-}
-
-# Loads the entry for a key, but only one from the cache, the key comes from the browser.
-load-key() {
-  while IFS=$sep read -r store entry _; do
-    if [ "$store/$entry" = "$1" ]; then
-      use-store "$store"
-      load "$entry"
-      return
-    fi
-  done < "$tmp/cache"
-
-  err "no such entry: $1"
 }
 
 url-origin() {
@@ -135,48 +55,79 @@ url-origin() {
     *) scheme=https ;;
   esac
 
-  host=${1#*://}
-  host=${host%%[/?#]*}
-  host=${host##*@}
-  printf '%s://%s\n' "${scheme,,}" "${host,,}"
+  printf '%s://%s\n' "${scheme,,}" "$(url-authority "$1")"
 }
 
-credential() {
+# Store helpers
+
+store-head() {
+  git -C "$1" rev-parse -q --verify HEAD || true
+}
+
+store-changes() {
+  if ! swallow git -C "$1" cat-file -e "$2^{commit}"; then
+    return 1
+  fi
+
+  git -C "$1" diff -z --name-only --no-renames "$2" "$3" -- '*.gpg' | while IFS= read -rd '' path; do
+    printf '%s\n' "${path%.gpg}"
+  done
+}
+
+# Entry helpers
+
+get-hosts() {
+  get-all url | while IFS= read -r url; do
+    [ -z "$url" ] || url-host "$url"
+  done
+}
+
+# Login helpers
+
+login-json() {
+  use-store "$1"
+  load "$2"
+
+  mapfile -t hosts < <(get-hosts)
+  kind=$(get proto || default-proto "$2")
+
+  if [ "${#hosts[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "$kind" != 'web' ] && { [ -n "$kind" ] || ! get pass > /dev/null; }; then
+    return 0
+  fi
+
   url=$(get url || true)
   name=$(url-host "$url")
+  totp=false
 
-  hosts=()
-  for i in "${!__sec__keys[@]}"; do
-    [ "${__sec__keys[i]}" != 'url' ] || [ -z "${__sec__values[i]}" ] || hosts+=("$(url-host "${__sec__values[i]}")")
-  done
+  if get totp > /dev/null; then
+    totp=true
+  fi
 
-  # Secrets go through the environment, other users can read a process' arguments.
-  BROWSERSEC_PASSWORD=$(get pass || true) jq -nc \
-    --arg key "$SEC_STORE/$1" \
-    --arg name "${name:-$1}" \
+  jq -nc \
+    --arg password "$(get pass || true)" \
+    --arg key "$SEC_STORE/$2" \
+    --arg name "${name:-$2}" \
     --arg username "$(get user || true)" \
     --arg origin "$([ -z "$url" ] || url-origin "$url")" \
-    --arg time "$(date -r "$SEC_STORE/$1.gpg" +%s)" \
-    '{key: $key, name: $name, username: $username, password: $ENV.BROWSERSEC_PASSWORD, origin: $origin,
-      hosts: $ARGS.positional, time: ($time | tonumber * 1000)}' \
+    --arg time "$(date -r "$SEC_STORE/$2.gpg" +%s)" \
+    --argjson totp "$totp" \
+    '{key: $key, name: $name, username: $username, password: $password, origin: $origin,
+      hosts: $ARGS.positional, time: ($time | tonumber * 1000), totp: $totp}' \
     --args "${hosts[@]}"
 }
 
-decrypt-into() {
-  load-key "$1" && credential "${1#"$SEC_STORE/"}" > "$2"
-}
-
-# Decrypts the entries for the keys on stdin, a few at a time. Prints a credential per line,
-# entries that fail are skipped with a warning.
-# Named batch and slot, sec's own globals like dir and n change underneath load-key.
-credentials() {
-  batch=$(mktemp -d "$tmp/credentials.XXXXXX")
+login-json-many() {
+  batch=$(mktemp -d "$tmp/logins.XXXXXX")
   slot=0
 
-  while IFS= read -r key; do
+  while IFS= read -r entry; do
     slot=$((slot + 1))
-    printf '%s\n' "$key" > "$batch/$slot.key"
-    (decrypt-into "$key" "$batch/$slot.json") &
+    printf '%s\n' "$entry" > "$batch/$slot.entry"
+    (login-json "$1" "$entry" > "$batch/$slot.json" && touch "$batch/$slot.done") &
 
     while [ "$(jobs -rp | wc -l)" -ge 4 ]; do
       wait -n || true
@@ -185,118 +136,177 @@ credentials() {
 
   wait
 
-  # gpg-agent runs out of secure memory with too many decryptions at once, those get another
-  # try one at a time.
-  for todo in "$batch"/*.key; do
-    [ -e "$todo" ] && [ ! -s "${todo%.key}.json" ] || continue
-    key=$(< "$todo")
-    (decrypt-into "$key" "${todo%.key}.json") || echo "skipping $key" >&2
+  # gpg-agent runs out of secure memory with too many decryptions simulateously,
+  # so we retry those once:)
+  for todo in "$batch"/*.entry; do
+    if [ ! -e "$todo" ] || [ -f "${todo%.entry}.done" ]; then
+      continue
+    fi
+
+    entry=$(< "$todo")
+
+    if ! (login-json "$1" "$entry" > "${todo%.entry}.json"); then
+      err "cannot decrypt $1/$entry" || return
+    fi
   done
 
   find "$batch" -name '*.json' -exec cat {} +
   rm -r "$batch"
 }
 
-# The HEAD of every store, as {store: commit}.
-version() {
-  jq -Rnc '[inputs | capture("^(?<store>.*) (?<head>[^ ]*)$") | {(.store): .head}] | add // {}' "$tmp/signature"
+# Snapshot helpers
+
+snapshot-file() {
+  state-file browsersec "$1"
+}
+
+snapshot-commit() {
+  file=$(snapshot-file "$1")
+
+  if [ -f "${file%.gpg}.commit" ]; then
+    cat "${file%.gpg}.commit"
+  fi
+}
+
+snapshot-read() {
+  if [ -z "$(snapshot-commit "$1")" ]; then
+    echo '[]'
+  else
+    decrypt "$(snapshot-file "$1")"
+  fi
+}
+
+snapshot-write() {
+  file=$(snapshot-file "$1")
+
+  use-store "$1"
+  encrypt "$file"
+  printf '%s\n' "$2" > "${file%.gpg}.commit"
+}
+
+snapshot-update() {
+  head=$(store-head "$1")
+  old=$(snapshot-commit "$1")
+
+  use-store "$1"
+
+  if [ -n "$old" ] && changed=$(store-changes "$1" "$old" "$head"); then
+    kept=$(snapshot-read "$1" | jq -c --arg store "$1" --arg changed "$changed" '
+      ($changed | split("\n") | map(select(. != "") | "\($store)/\(.)")) as $keys
+      | map(select(.key as $key | $keys | index($key) | not))')
+  else
+    changed=$(list-entries)
+    kept='[]'
+  fi
+
+  fresh=$(
+    while IFS= read -r entry; do
+      if [ -n "$entry" ] && exists "$entry"; then
+        printf '%s\n' "$entry"
+      fi
+    done <<< "$changed" | login-json-many "$1" | jq -sc '.'
+  )
+
+  jq -nc --argjson kept "$kept" --argjson fresh "$fresh" '$kept + $fresh' | snapshot-write "$1" "$head"
+}
+
+snapshot-get() {
+  for store in "${stores[@]}"; do
+    for key; do
+      if [[ $key == "$store"/* ]]; then
+        snapshot-read "$store"
+        break
+      fi
+    done
+  done | jq -c -s '[.[][]] as $logins | $ARGS.positional[] as $key | $logins[] | select(.key == $key)' --args "$@"
+}
+
+# Catalog helpers
+
+catalog-file() {
+  printf '%s/catalog/%s\n' "$tmp" "${1//\//%}"
+}
+
+catalog-commit() {
+  file=$(catalog-file "$1")
+
+  if [ -f "$file.commit" ]; then
+    cat "$file.commit"
+  fi
+}
+
+catalog-write() {
+  file=$(catalog-file "$1")
+
+  mkdir -p "${file%/*}"
+  snapshot-read "$1" | jq -c --arg store "$1" '.[] | {key, store: $store, entry: (.key | ltrimstr("\($store)/")),
+    hosts, username, totp}' > "$file.tmp"
+  mv "$file.tmp" "$file.json"
+  snapshot-commit "$1" > "$file.commit"
+}
+
+catalog-read() {
+  for store in "${stores[@]}"; do
+    file=$(catalog-file "$store")
+
+    if [ -f "$file.json" ]; then
+      cat "$file.json"
+    fi
+  done
+}
+
+catalog-version() {
+  for store in "${stores[@]}"; do
+    jq -nc --arg store "$store" --arg commit "$(catalog-commit "$store")" '{($store): $commit}'
+  done | jq -sc 'add // {}'
+}
+
+catalog-has() {
+  catalog-read | jq -se --arg key "$1" 'any(.[]; .key == $key)' > /dev/null
+}
+
+catalog-match() {
+  catalog-read | jq -nr --arg page "$1" '[inputs] as $logins
+    | ($logins[] | select(.hosts | index($page)) | .key),
+      ($logins[] | select((.hosts | index($page) | not) and any(.hosts[]; . as $host | $page | endswith(".\($host)"))) | .key)'
+}
+
+catalog-load() {
+  # The key comes from the browser, so only entries in the catalog are loaded.
+  login=$(catalog-read | jq -c --arg key "$1" 'select(.key == $key)')
+
+  if [ -z "$login" ]; then
+    err "no such entry: $1" || return
+  fi
+
+  use-store "$(jq -r '.store' <<< "$login")"
+  load "$(jq -r '.entry' <<< "$login")"
+}
+
+catalog-json() {
+  catalog-read | jq -sc '{entries: map(.store |= (split("/") | last))}'
 }
 
 # Request handlers
 
 cmd-logins() {
-  page=$(url-host "$(jq -r '.origin // ""' <<< "$1")")
-
-  exact=()
-  subdomain=()
-
-  while IFS=$sep read -r store entry hosts _; do
-    read -ra hosts <<< "$hosts"
-    rank=
-
-    for host in "${hosts[@]}"; do
-      if [ "$host" = "$page" ]; then
-        rank=exact
-        break
-      elif [[ $page == *."$host" ]]; then
-        rank=subdomain
-      fi
-    done
-
-    case $rank in
-      exact) exact+=("$store/$entry") ;;
-      subdomain) subdomain+=("$store/$entry") ;;
-    esac
-  done < "$tmp/cache"
-
-  for key in "${exact[@]}" "${subdomain[@]}"; do
-    load-key "$key"
-    credential "${key#"$SEC_STORE/"}"
-  done | jq -sc '{logins: .}'
-}
-
-cache-file() {
-  local_name=${1#"$SEC_DATA_HOME/"}
-  printf '%s/browsersec/%s.gpg\n' "${XDG_STATE_HOME:-$HOME/.local/state}" "${local_name//\//%}"
-}
-
-# The logins of one store as a JSON array. Decrypting them one by one is slow with RSA keys, so they
-# are kept between runs in a cache, encrypted for the store's own recipients like the store itself.
-# A cached login is only reused when git shows its entry unchanged since the cache was written.
-store-logins() {
-  cachefile=$(cache-file "$1")
-  commit_cached=
-  commit_now=$([ ! -d "$1/.git" ] || git -C "$1" rev-parse -q --verify HEAD || true)
-
-  wanted=$(
-    while IFS=$sep read -r store entry _; do
-      [ "$store" != "$1" ] || printf '%s/%s\n' "$store" "$entry"
-    done < "$tmp/cache"
-  )
-
-  reusable='{}'
-
-  if [ -n "$commit_now" ] && [ -f "$cachefile" ] && snapshot=$(decrypt "$cachefile"); then
-    commit_cached=$(jq -r '.commit' <<< "$snapshot")
-
-    if git -C "$1" cat-file -e "$commit_cached^{commit}" 2>/dev/null; then
-      reusable=$(
-        git -C "$1" diff -z --name-only --no-renames "$commit_cached" "$commit_now" -- '*.gpg' |
-          BROWSERSEC_SNAPSHOT=$snapshot jq -Rsc --arg store "$1" '
-            (split("\u0000") | map(select(. != "") | "\($store)/\(rtrimstr(".gpg"))")) as $touched
-            | [$ENV.BROWSERSEC_SNAPSHOT | fromjson | .logins[] | select(.key as $key | $touched | index($key) | not) | {(.key): .}] | add // {}'
-      )
-    fi
-  fi
-
-  missing=$(jq -r --arg wanted "$wanted" '. as $reusable | $wanted | split("\n")[] | select(. != "" and $reusable[.] == null)' <<< "$reusable")
-  fresh=$(printf '%s\n' "$missing" | { grep -v '^$' || true; } | credentials | jq -sc '.')
-  merged=$(BROWSERSEC_FRESH=$fresh jq -c --arg wanted "$wanted" \
-    '. as $reusable | [$wanted | split("\n")[] | select(. != "") | $reusable[.] // empty] + ($ENV.BROWSERSEC_FRESH | fromjson)' <<< "$reusable")
-
-  if [ -n "$commit_now" ] && { [ -n "$missing" ] || [ "${commit_cached:-}" != "$commit_now" ] || [ "$(jq 'length' <<< "$reusable")" != "$(jq 'length' <<< "$merged")" ]; }; then
-    BROWSERSEC_LOGINS=$merged jq -nc --arg commit "$commit_now" '{commit: $commit, logins: ($ENV.BROWSERSEC_LOGINS | fromjson)}' |
-      (use-store "$1" && encrypt "$cachefile")
-  fi
-
-  printf '%s\n' "$merged"
+  mapfile -t keys < <(catalog-match "$(url-host "$(jq -r '.origin // ""' <<< "$1")")")
+  snapshot-get "${keys[@]}" | jq -sc '{logins: .}'
 }
 
 cmd-all() {
-  while IFS= read -r line; do
-    store-logins "${line% *}"
-  done < "$tmp/signature" | jq -sc --argjson version "$(version)" '{version: $version, logins: add // []}'
+  for store in "${stores[@]}"; do
+    snapshot-read "$store"
+  done | jq -sc --argjson version "$(catalog-version)" '{version: $version, logins: add // []}'
 }
 
 cmd-version() {
-  jq -nc --argjson version "$(version)" '{version: $version}'
+  jq -nc --argjson version "$(catalog-version)" '{version: $version}'
 }
 
-# The entries that changed since a version, by diffing each store's history.
-# Answers {full: true} when the history doesn't connect, and a reload is needed.
 cmd-changes() {
   since=$(jq -c '.since // {}' <<< "$1")
-  version=$(version)
+  version=$(catalog-version)
 
   if [ "$(jq -c 'keys' <<< "$since")" != "$(jq -c 'keys' <<< "$version")" ]; then
     jq -nc --argjson version "$version" '{version: $version, full: true}'
@@ -305,71 +315,64 @@ cmd-changes() {
 
   touched=()
 
-  while IFS= read -r store; do
+  for store in "${stores[@]}"; do
     old=$(jq -r --arg store "$store" '.[$store]' <<< "$since")
     new=$(jq -r --arg store "$store" '.[$store]' <<< "$version")
-    [ "$old" != "$new" ] || continue
 
-    if [ -z "$old" ] || [ -z "$new" ] || ! git -C "$store" cat-file -e "$old^{commit}" 2>/dev/null; then
+    if [ "$old" = "$new" ]; then
+      continue
+    fi
+
+    if ! changed=$(store-changes "$store" "$old" "$new"); then
       jq -nc --argjson version "$version" '{version: $version, full: true}'
       return
     fi
 
-    while IFS= read -rd '' path; do
-      touched+=("$store/${path%.gpg}")
-    done < <(git -C "$store" diff -z --name-only --no-renames "$old" "$new" -- '*.gpg')
-  done < <(jq -r 'keys[]' <<< "$version")
-
-  # Entries that are gone, or lost their url, are removed. The rest is decrypted again.
-  current=$(
-    while IFS=$sep read -r store entry hosts _; do
-      [ -z "$hosts" ] || printf '%s/%s\n' "$store" "$entry"
-    done < "$tmp/cache"
-  )
+    while IFS= read -r entry; do
+      if [ -n "$entry" ]; then
+        touched+=("$store/$entry")
+      fi
+    done <<< "$changed"
+  done
 
   present=()
   removed=()
 
   for key in "${touched[@]}"; do
-    if grep -Fxq -- "$key" <<< "$current"; then
+    if catalog-has "$key"; then
       present+=("$key")
     else
       removed+=("$key")
     fi
   done
 
-  logins=$(printf '%s\n' "${present[@]}" | { grep -v '^$' || true; } | credentials | jq -sc '.')
-
-  BROWSERSEC_LOGINS=$logins jq -nc --argjson version "$version" \
-    '{version: $version, logins: ($ENV.BROWSERSEC_LOGINS | fromjson), removed: $ARGS.positional}' --args "${removed[@]}"
+  snapshot-get "${present[@]}" | jq -sc --argjson version "$version" \
+    '{version: $version, logins: ., removed: $ARGS.positional}' --args "${removed[@]}"
 }
 
 cmd-list() {
-  jq -Rsc --arg sep "$sep" '
-    [split("\n")[] | select(. != "") | split($sep) | {
-      key: "\(.[0])/\(.[1])",
-      store: (.[0] | split("/") | last),
-      entry: .[1],
-      hosts: (.[2] | split(" ") | map(select(. != ""))),
-      username: .[3],
-      totp: (.[4] | split(" ") | index("totp") != null)
-    }] | {entries: .}' "$tmp/cache"
+  catalog-json
 }
 
 cmd-secret() {
   key=$(jq -r '.key // ""' <<< "$1")
-  load-key "$key"
-  credential "${key#"$SEC_STORE/"}" | jq -c '{login: .}'
+
+  if ! catalog-has "$key"; then
+    err "no such entry: $key" || return
+  fi
+
+  snapshot-get "$key" | jq -c '{login: .}'
 }
 
 cmd-code() {
   key=$(jq -r '.key // ""' <<< "$1")
 
-  load-key "$key"
+  catalog-load "$key"
+
   code=$(get totp)
   code=$(render "$key" 0 "$code")
 
-  BROWSERSEC_CODE=$code jq -nc '{code: $ENV.BROWSERSEC_CODE}'
+  jq -nc --arg code "$code" '{code: $code}'
 }
 
 cmd-copy() {
@@ -381,19 +384,37 @@ cmd-copy() {
     *) err "cannot copy field '$field'" ;;
   esac
 
-  load-key "$key"
+  catalog-load "$key"
+
   value=$(get "$field")
   value=$(render "$key" 0 "$value")
+
   emit 1 0 "$value"
 
   echo '{"copied": true}'
 }
 
 respond() {
+  rm -rf "$tmp/memo"
+  MEMO=$tmp/memo
+
+  mapfile -t stores < <(list-stores)
+
   id=$(jq '.id' <<< "$1")
   type=$(jq -r '.type // "logins"' <<< "$1")
 
-  refresh
+  for store in "${stores[@]}"; do
+    use-store "$store"
+    head=$(store-head "$store")
+
+    if [ "$(snapshot-commit "$store")" != "$head" ]; then
+      snapshot-update "$store"
+    fi
+
+    if [ "$(catalog-commit "$store")" != "$head" ]; then
+      catalog-write "$store"
+    fi
+  done
 
   case $type in
     logins) response=$(cmd-logins "$1") ;;
@@ -411,17 +432,14 @@ respond() {
 }
 
 serve() {
-  # Responses go to stdout, keep everything else off it. Firefox passes the backend
-  # fds of its own to watch it with, closing those makes Firefox kill it.
-  exec {out}>&1 1>&2
+  exec {out}>&1 1>&2 # responses go via stdout, so we must not print anything else there
 
   tmp=$(mkpriv browsersec)
   trap 'rm -rf "$tmp"' EXIT
 
   while IFS= read -r request; do
-    # A failed request must not take the backend down.
     set +e
-    (set -e; respond "$request")
+    (set -e; respond "$request") # failed requests must not take the backend down
     status=$?
     set -e
 
