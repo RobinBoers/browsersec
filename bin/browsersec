@@ -87,6 +87,12 @@ get-hosts() {
   done
 }
 
+get-origins() {
+  get-all url | while IFS= read -r url; do
+    [ -z "$url" ] || url-origin "$url"
+  done
+}
+
 # Login helpers
 
 login-json() {
@@ -104,8 +110,7 @@ login-json() {
     return 0
   fi
 
-  url=$(get url || true)
-  name=$(url-host "$url")
+  name=${hosts[0]}
   totp=false
 
   if get totp > /dev/null; then
@@ -117,10 +122,11 @@ login-json() {
     --arg key "$SEC_STORE/$2" \
     --arg name "${name:-$2}" \
     --arg username "$(get user || true)" \
-    --arg origin "$([ -z "$url" ] || url-origin "$url")" \
+    --arg origins "$(get-origins)" \
     --arg time "$(date -r "$SEC_STORE/$2.gpg" +%s)" \
     --argjson totp "$totp" \
-    '{key: $key, name: $name, username: $username, password: $password, origin: $origin,
+    '{key: $key, name: $name, username: $username, password: $password,
+      origins: ($origins | split("\n") | map(select(. != ""))),
       hosts: $ARGS.positional, time: ($time | tonumber * 1000), totp: $totp}' \
     --args "${hosts[@]}"
 }
@@ -245,7 +251,7 @@ catalog-write() {
 
   mkdir -p "${file%/*}"
   snapshot-read "$1" | jq -c --arg store "$1" '.[] | {key, store: $store, entry: (.key | ltrimstr("\($store)/")),
-    hosts, username, totp}' > "$file.tmp"
+    hosts, origins, username, totp}' > "$file.tmp"
   mv "$file.tmp" "$file.json"
   snapshot-commit "$1" > "$file.commit"
 }

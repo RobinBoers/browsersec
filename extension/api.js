@@ -212,29 +212,60 @@ async function codeFor(origin) {
   return (await request({ type: 'code', key: entry.key }))?.code ?? null
 }
 
+// Whether Firefox itself would offer the entry on an origin: the same site, on any subdomain.
+const offeredOn = (entry, origin) =>
+  modules.originsOf(entry).some(login =>
+    LoginHelper.isOriginMatching(login, origin, { schemeUpgrades: LoginHelper.schemeUpgrades, acceptDifferentSubdomains: true })
+  )
+
+// The toolbar menu fills any entry anywhere, unlike Firefox's own menus, so filling one where Firefox
+// wouldn't offer it is confirmed first. That covers phishing sites and frames of other sites embedded
+// in the page.
+async function confirmFill(browser, entry, origin) {
+  if (offeredOn(entry, origin)) return true
+
+  const prompt = Services.prompt
+  const result = await prompt.asyncConfirmEx(
+    browser.browsingContext,
+    prompt.MODAL_TYPE_TAB,
+    "Fill on another site?",
+    `${entry.hosts.join(", ") || entry.entry} is not ${origin}.`,
+    prompt.BUTTON_POS_0 * prompt.BUTTON_TITLE_IS_STRING + prompt.BUTTON_POS_1 * prompt.BUTTON_TITLE_CANCEL + prompt.BUTTON_POS_1_DEFAULT,
+    "Fill anyway",
+    null,
+    null,
+    null,
+    false
+  )
+  return result.get("buttonNumClicked") == 0
+}
+
 // Filling from the toolbar menu, into the field our actor picks: a one-time code when that's what
 // the page asks for, or else the login, through Firefox's own form filling.
 async function fill(window, entry) {
   const browser = window.gBrowser.selectedBrowser
   const global = focusedGlobal(window)
   const target = await global.getActor(ACTOR).sendQuery("target")
-  use(entry.key, siteOf(browser))
+  const formOrigin = LoginHelper.getLoginOrigin(global.documentURI.spec)
+  const code = target.code && entry.totp
 
-  if (target.code && entry.totp) {
-    const response = await request({ type: 'code', key: entry.key })
-    if (response) await global.getActor(ACTOR).sendQuery("fill-code", { code: response.code })
+  if (!code && !target.login) {
+    log(`fill: no field to fill on ${global.documentURI.spec}`)
     return
   }
 
-  if (!target.login) {
-    log(`fill: no field to fill on ${global.documentURI.spec}`)
+  if (!(await confirmFill(browser, entry, formOrigin))) return
+  use(entry.key, siteOf(browser))
+
+  if (code) {
+    const response = await request({ type: 'code', key: entry.key })
+    if (response) await global.getActor(ACTOR).sendQuery("fill-code", { code: response.code })
     return
   }
 
   const response = await request({ type: 'secret', key: entry.key })
   if (!response) return
 
-  const formOrigin = LoginHelper.getLoginOrigin(global.documentURI.spec)
   global.getActor("LoginManager").fillForm({
     browser,
     loginFormOrigin: formOrigin,
@@ -250,11 +281,11 @@ async function enable(extension) {
   // Through moz-extension, content processes can't read the extension's files directly from disk.
   Services.io.getProtocolHandler("resource").QueryInterface(Ci.nsIResProtocolHandler).setSubstitution(RESOURCE, extension.baseURI)
 
-  const { SecStorage, toLogin, hostOf, matches, keyForGuid } = ChromeUtils.importESModule(`resource://${RESOURCE}/Storage.sys.mjs`)
+  const { SecStorage, toLogin, originsOf, hostOf, matches, keyForGuid } = ChromeUtils.importESModule(`resource://${RESOURCE}/Storage.sys.mjs`)
   const { Panel } = ChromeUtils.importESModule(`resource://${RESOURCE}/Panel.sys.mjs`)
   const { BrowsersecFillParent } = ChromeUtils.importESModule(`resource://${RESOURCE}/FillParent.sys.mjs`)
   const { BrowsersecAboutLoginsParent } = ChromeUtils.importESModule(`resource://${RESOURCE}/AboutLoginsParent.sys.mjs`)
-  Object.assign(modules, { toLogin, hostOf, matches, BrowsersecFillParent, BrowsersecAboutLoginsParent })
+  Object.assign(modules, { toLogin, originsOf, hostOf, matches, BrowsersecFillParent, BrowsersecAboutLoginsParent })
 
   // sec takes the place of Firefox's own storage, which comes back when browsersec stops.
   const manager = Services.logins.wrappedJSObject
