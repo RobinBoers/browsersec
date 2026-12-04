@@ -132,37 +132,29 @@ login-json() {
 }
 
 login-json-many() {
-  batch=$(mktemp -d "$tmp/logins.XXXXXX")
-  slot=0
+  exec {logins}>&1
 
-  while IFS= read -r entry; do
-    slot=$((slot + 1))
-    printf '%s\n' "$entry" > "$batch/$slot.entry"
-    (login-json "$1" "$entry" > "$batch/$slot.json" && touch "$batch/$slot.done") &
+  failed=$(
+    while IFS= read -r entry; do
+      { (login-json "$1" "$entry" >&"$logins") || printf '%s\n' "$entry"; } &
 
-    while [ "$(jobs -rp | wc -l)" -ge 4 ]; do
-      wait -n || true
+      while [ "$(jobs -rp | wc -l)" -ge 4 ]; do
+        wait -n || true
+      done
     done
-  done
 
-  wait
+    wait
+  )
 
   # gpg-agent runs out of secure memory with too many decryptions simulateously,
   # so we retry those once:)
-  for todo in "$batch"/*.entry; do
-    if [ ! -e "$todo" ] || [ -f "${todo%.entry}.done" ]; then
-      continue
-    fi
-
-    entry=$(< "$todo")
-
-    if ! (login-json "$1" "$entry" > "${todo%.entry}.json"); then
+  while IFS= read -r entry; do
+    if [ -n "$entry" ] && ! (login-json "$1" "$entry"); then
       err "cannot decrypt $1/$entry" || return
     fi
-  done
+  done <<< "$failed"
 
-  find "$batch" -name '*.json' -exec cat {} +
-  rm -r "$batch"
+  exec {logins}>&-
 }
 
 # Snapshot helpers
